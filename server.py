@@ -7,7 +7,7 @@
 #   "pyobjc-framework-Quartz; sys_platform == 'darwin'",
 # ]
 # ///
-"""Video Feeder — record QA sessions via OBS and analyze them with Gemini."""
+"""Video Feeder — record QA sessions via OBS and have a model that can watch video report on them."""
 
 from __future__ import annotations
 
@@ -62,6 +62,13 @@ CONFIG_PATH = Path(
 RUNS_DIR = Path(os.environ.get("VIDEO_FEEDER_RUNS_DIR", "~/.qa-runs/video-feeder")).expanduser()
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+# Which model watches the recording: "astra" (through the Codex CLI) or "gemini".
+WITNESS = os.environ.get("VIDEO_FEEDER_WITNESS", "astra").strip().lower()
+ASTRA_MODEL = os.environ.get("VIDEO_FEEDER_ASTRA_MODEL", "gpt-6.3-astra")
+ASTRA_EFFORT = os.environ.get("VIDEO_FEEDER_ASTRA_EFFORT", "medium")
+ASTRA_TIMEOUT_SECONDS = int(os.environ.get("VIDEO_FEEDER_ASTRA_TIMEOUT_SECONDS", "900"))
+RECORDING_SETTLE_TIMEOUT_SECONDS = 15.0
+RECORDING_SETTLE_POLL_SECONDS = 0.25
 QA_PROFILE = os.environ.get("VIDEO_FEEDER_OBS_PROFILE", "Video Feeder QA")
 QA_SCENE_COLLECTION = os.environ.get("VIDEO_FEEDER_OBS_SCENE_COLLECTION", "Video Feeder QA")
 QA_SCENE = os.environ.get("VIDEO_FEEDER_OBS_SCENE", "Video Feeder")
@@ -665,6 +672,7 @@ def _ensure_obs_capture(
 
     # Reuse existing source if it already targets the right window
     existing_ok = False
+    source_exists = True
     try:
         cur = cl.get_input_settings(QA_SOURCE)
         cur_window = (cur.input_settings or {}).get("window")
@@ -674,10 +682,11 @@ def _ensure_obs_capture(
             existing_ok = _update_existing_source(cl, window_id, warnings)
     except Exception:
         # Source doesn't exist yet — create it
-        pass
+        source_exists = False
 
     if not existing_ok:
-        _obs_try(cl, "remove_input", QA_SOURCE, warnings=warnings)
+        # Nothing to remove on a first run; the attempt stays as a guard, without the warning.
+        _obs_try(cl, "remove_input", QA_SOURCE, warnings=warnings if source_exists else None)
         existing_ok = _create_capture_source(cl, window_id, warnings)
 
     if existing_ok:
@@ -1284,13 +1293,134 @@ def _query_gemini_with_ref(file_ref: dict[str, str], prompt: str) -> str:
     return response.text
 
 
+ASTRA_VIDEO_PREAMBLE = """\
+The recording is the video file at {path}
+
+Watch it with Video Understanding before you answer: frames across the whole \
+clip, closer looks where something changes, and the audio track for spoken \
+narration. If you cannot hear the audio directly, transcribe it locally and say \
+that you did. Report only what the recording and the evidence below show. Your \
+final message is the whole report: no preamble and no offers of further help.
+
+"""
+
+ASTRA_IMAGE_PREAMBLE = """\
+The screenshot is attached. Report only what it and the evidence below show. \
+Your final message is the whole report: no preamble and no offers of further help.
+
+"""
+
+
+def _find_codex() -> str | None:
+    """The Codex CLI, which is how Astra is reached. An MCP server's PATH is often bare."""
+    override = os.environ.get("VIDEO_FEEDER_CODEX_BIN")
+    if override:
+        return override if Path(override).expanduser().exists() else None
+    found = shutil.which("codex")
+    if found:
+        return found
+    for candidate in ("~/.local/bin/codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"):
+        path = Path(candidate).expanduser()
+        if path.exists():
+            return str(path)
+    return None
+
+
+def _parse_codex_events(stdout: str) -> tuple[str, bool]:
+    """Read `codex exec --json` output: the final message, and whether the video was viewed."""
+    message = ""
+    watched = False
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "item.completed":
+            continue
+        item = event.get("item") or {}
+        if item.get("type") == "agent_message" and item.get("text"):
+            message = item["text"]
+        elif (
+            item.get("type") == "mcp_tool_call"
+            and str(item.get("tool", "")).endswith("video_view")
+            and item.get("status") == "completed"
+        ):
+            watched = True
+    return message.strip(), watched
+
+
+def _query_astra(path: Path, prompt: str) -> str:
+    """Have Astra watch a video (or look at an image) through the Codex CLI and report."""
+    codex = _find_codex()
+    if not codex:
+        return "Astra error: codex CLI not found (set VIDEO_FEEDER_CODEX_BIN, or VIDEO_FEEDER_WITNESS=gemini)"
+
+    path = Path(path).expanduser().resolve()
+    is_image = path.suffix.lower() in IMAGE_EXTENSIONS and path.suffix.lower() != ".gif"
+    cmd = [
+        codex, "exec",
+        "-m", ASTRA_MODEL,
+        # Daybreak refuses this model, and a user's default effort may be far higher than this needs.
+        "-c", "daybreak=false",
+        "-c", f"model_reasoning_effort={ASTRA_EFFORT}",
+        "--skip-git-repo-check",
+        # The prompt carries app logs, which are untrusted text: the model may read, never write.
+        "-s", "read-only",
+        "--ephemeral",
+        "--json",
+    ]
+    if is_image:
+        cmd += ["-i", str(path)]
+        full_prompt = ASTRA_IMAGE_PREAMBLE + prompt
+    else:
+        full_prompt = ASTRA_VIDEO_PREAMBLE.format(path=path) + prompt
+    # After -i, which takes a list of files: an option must come between it and the "-" prompt.
+    cmd += ["-C", str(path.parent), "-"]
+
+    try:
+        result = subprocess.run(
+            cmd,
+            input=full_prompt,
+            capture_output=True,
+            text=True,
+            timeout=ASTRA_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return f"Astra error: codex timed out after {ASTRA_TIMEOUT_SECONDS}s"
+    except OSError as exc:
+        return f"Astra error: could not run codex: {exc}"
+
+    message, watched = _parse_codex_events(result.stdout or "")
+    if result.returncode != 0:
+        detail = (result.stdout or "").strip().splitlines()[-3:] + (result.stderr or "").strip().splitlines()[-3:]
+        return f"Astra error: codex exited {result.returncode}: " + " | ".join(detail)[-1500:]
+    if not message:
+        return "Astra error: codex returned no report"
+    if not is_image and not watched:
+        # A report with no completed video_view call was written blind. Never pass it off as a witness.
+        return "Astra error: the model answered without watching the video (no video_view call completed)"
+    return message
+
+
+def _query_witness(path: Path, prompt: str) -> str:
+    """Send a recording and a prompt to whichever model is the witness."""
+    if WITNESS == "gemini":
+        return _query_gemini_inline(path, prompt)
+    if WITNESS == "astra":
+        return _query_astra(path, prompt)
+    return f"Astra error: unknown VIDEO_FEEDER_WITNESS {WITNESS!r} (use astra or gemini)"
+
+
+def _witness_label() -> str:
+    return f"gemini:{GEMINI_MODEL}" if WITNESS == "gemini" else f"astra:{ASTRA_MODEL}"
+
+
 def _upload_video_and_analyze(path: Path, prompt: str) -> str:
-    """Analyze a video: try inline first, fall back to File API for large files."""
-    return _query_gemini_inline(path, prompt)
+    return _query_witness(path, prompt)
 
 
 def _is_analysis_error(analysis: str) -> bool:
-    return analysis.startswith("Gemini error:")
+    return analysis.startswith(("Gemini error:", "Astra error:"))
 
 
 def _copy_recording_into_run(output_path: str | Path, run_dir: Path) -> Path:
@@ -1304,6 +1434,67 @@ def _copy_recording_into_run(output_path: str | Path, run_dir: Path) -> Path:
     return dest
 
 
+def _find_ffmpeg() -> str | None:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
+def _repair_recording(path: Path) -> str | None:
+    """Re-encode the audio so the file decodes cleanly. Returns a warning if it could not.
+
+    OBS's fragmented mp4 can end on a broken AAC packet. ffmpeg skips it, but the
+    witness's decoder rejects the whole track and the narration is lost.
+    """
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        return "ffmpeg not found; recording left as OBS wrote it, and its audio may not decode"
+    tmp = path.with_name(f"{path.stem}.repair{path.suffix}")
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-y", "-v", "error", "-i", str(path),
+             "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(tmp)],
+            capture_output=True, text=True, timeout=180,
+        )
+        ok = result.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0
+        detail = (result.stderr or "").strip()[-300:]
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        ok, detail = False, str(exc)
+    if ok:
+        os.replace(tmp, path)
+        return None
+    tmp.unlink(missing_ok=True)
+    return f"Could not repair the recording's audio; left as OBS wrote it: {detail}"
+
+
+def _wait_for_recording_file(cl: Any, path: str | Path, timeout_secs: float = RECORDING_SETTLE_TIMEOUT_SECONDS) -> bool:
+    """Wait until OBS has finished writing the recording. Returns False on timeout.
+
+    stop_record returns while OBS is still flushing the file. A copy taken then
+    is seconds short and ends on a broken audio packet.
+    """
+    target = Path(path).expanduser()
+    deadline = time.monotonic() + timeout_secs
+    last_size = -1
+    while True:
+        status = _obs_try(cl, "get_record_status", warnings=None)
+        active = bool(_obs_attr(status, "output_active", "outputActive")) if status is not None else False
+        try:
+            size = target.stat().st_size
+        except OSError:
+            size = -1
+        if not active and size == last_size:
+            return True
+        last_size = size
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(RECORDING_SETTLE_POLL_SECONDS)
+
+
 def _stop_obs_recording(manifest: dict[str, Any]) -> str:
     if manifest.get("obs_output_path"):
         return str(manifest["obs_output_path"])
@@ -1311,6 +1502,8 @@ def _stop_obs_recording(manifest: dict[str, Any]) -> str:
     result = cl.stop_record()
     output_path = result.output_path
     manifest["obs_output_path"] = output_path
+    if not _wait_for_recording_file(cl, output_path):
+        _append_warning(manifest, "OBS was still writing the recording when it was copied; the end may be cut off")
     return output_path
 
 
@@ -1506,7 +1699,7 @@ def start_capture(run_id: str = "", max_seconds: int = DEFAULT_CAPTURE_MAX_SECON
 
 @mcp.tool()
 def stop_and_analyze(run_id: str = "", context: str = "") -> str:
-    """Step 3: stop recording and get Gemini witness report. Run_id is optional if only one session active."""
+    """Step 3: stop recording and get the witness report from the model that watches it. Run_id is optional if only one session active."""
     if run_id:
         try:
             resolved_run_id = _validate_run_id(run_id)
@@ -1587,6 +1780,9 @@ def stop_and_analyze(run_id: str = "", context: str = "") -> str:
                 recording_path = Path(manifest["recording_path"])
             else:
                 recording_path = _copy_recording_into_run(output_path, _run_dir(resolved_run_id))
+                repair_warning = _repair_recording(recording_path)
+                if repair_warning:
+                    _append_warning(manifest, repair_warning)
             manifest["recording_path"] = str(recording_path)
             if not manifest.get("scoped_logs"):
                 _slice_capture_logs(manifest)
@@ -1606,9 +1802,10 @@ def stop_and_analyze(run_id: str = "", context: str = "") -> str:
 
         prompt = _build_evidence_prompt(manifest)
         try:
-            witness_report = _query_gemini_inline(recording_path, prompt)
+            witness_report = _query_witness(recording_path, prompt)
         except Exception as exc:
-            witness_report = f"Gemini error: witness query failed: {exc}"
+            witness_report = f"{'Gemini' if WITNESS == 'gemini' else 'Astra'} error: witness query failed: {exc}"
+        manifest["witness"] = _witness_label()
         analysis_path = _run_dir(resolved_run_id) / "witness-report.md"
         analysis_path.write_text(f"# Witness Report\n\n{witness_report}\n", encoding="utf-8")
         manifest["analysis_path"] = str(analysis_path)
@@ -1643,7 +1840,7 @@ def stop_and_analyze(run_id: str = "", context: str = "") -> str:
 
 @mcp.tool()
 def ask_witness(question: str, run_id: str = "") -> str:
-    """Step 4: ask follow-up questions about the video. Gemini re-watches without re-uploading."""
+    """Step 4: ask follow-up questions about the video. The witness watches it again to answer."""
     try:
         resolved_run_id = _resolve_run_id(run_id, include_reported=True)
         manifest = _load_manifest(resolved_run_id)
@@ -1676,7 +1873,7 @@ def ask_witness(question: str, run_id: str = "") -> str:
     )
 
     try:
-        answer = _query_gemini_inline(Path(recording_path), prompt)
+        answer = _query_witness(Path(recording_path), prompt)
     except Exception as exc:
         return f"Error querying witness: {exc}"
 
@@ -1769,6 +1966,7 @@ def _stop_raw_and_analyze(context: str = "") -> str:
         cl = _get_obs()
         result = cl.stop_record()
         output_path = result.output_path
+        _wait_for_recording_file(cl, output_path)
     except Exception as exc:
         return f"Error stopping recording: {exc}"
 
@@ -1787,20 +1985,16 @@ def _stop_raw_and_analyze(context: str = "") -> str:
 
     try:
         analysis = _upload_video_and_analyze(path, prompt)
-        if analysis.startswith("Gemini error:"):
+        if _is_analysis_error(analysis):
             return f"Recording saved to {output_path}, but {analysis}"
         return analysis
     except Exception as exc:
-        return f"Recording saved to {output_path}, but Gemini analysis failed: {exc}"
+        return f"Recording saved to {output_path}, but analysis failed: {exc}"
 
 
 @mcp.tool()
 def analyze_bug(file_path: str, context: str = "") -> str:
     """Analyze an existing video/screenshot file. For live recording, use prepare_session() instead."""
-    client, err = _get_gemini()
-    if err:
-        return f"Error: {err}"
-
     path = Path(file_path).expanduser().resolve()
     if not path.exists():
         return f"Error: File not found: {path}"
@@ -1819,11 +2013,15 @@ def analyze_bug(file_path: str, context: str = "") -> str:
     if context:
         prompt += f"\n\nAdditional context from the developer:\n{context}"
 
-    if is_video:
+    if is_video or WITNESS == "astra":
         try:
             return _upload_video_and_analyze(path, prompt)
         except Exception as exc:
-            return f"Gemini analysis failed: {exc}"
+            return f"Analysis failed: {exc}"
+
+    client, err = _get_gemini()
+    if err:
+        return f"Error: {err}"
 
     mime = IMAGE_MIMES.get(suffix, "image/png")
     try:
