@@ -226,7 +226,7 @@ class ManifestAndPromptTests(unittest.TestCase):
                 server._active_sessions[run_id] = {"process": FakeProcess(), "status": "recording"}
 
                 with mock.patch.object(server, "_get_obs", return_value=FakeObs()), \
-                     mock.patch.object(server, "_query_gemini_inline", return_value="Gemini error: no key"):
+                     mock.patch.object(server, "_query_witness", return_value="Gemini error: no key"):
                     result = server.stop_and_analyze(run_id)
 
                 loaded = server._load_manifest(run_id)
@@ -275,7 +275,7 @@ class ManifestAndPromptTests(unittest.TestCase):
                 server._active_sessions[run_id] = {"process": FakeProcess(), "status": "recording"}
 
                 with mock.patch.object(server, "_get_obs", return_value=FakeObs()), \
-                     mock.patch.object(server, "_query_gemini_inline", side_effect=RuntimeError("gemini exploded")):
+                     mock.patch.object(server, "_query_witness", side_effect=RuntimeError("gemini exploded")):
                     result = server.stop_and_analyze(run_id)
 
                 loaded = server._load_manifest(run_id)
@@ -312,7 +312,7 @@ class WitnessTests(unittest.TestCase):
                 recording = run_dir / "recording.mov"
                 recording.write_text("fake video", encoding="utf-8")
                 with mock.patch.object(
-                    server, "_query_gemini_inline", return_value="The button was gray at 0:12."
+                    server, "_query_witness", return_value="The button was gray at 0:12."
                 ) as mock_query:
                     result = server.ask_witness("What color was the button at 0:12?", run_id=run_id)
 
@@ -351,9 +351,9 @@ class WitnessTests(unittest.TestCase):
                 }
                 server._save_manifest(manifest)
 
-                with mock.patch.object(server, "_query_gemini_inline", return_value="Answer 1"):
+                with mock.patch.object(server, "_query_witness", return_value="Answer 1"):
                     server.ask_witness("Q1?", run_id=run_id)
-                with mock.patch.object(server, "_query_gemini_inline", return_value="Answer 2"):
+                with mock.patch.object(server, "_query_witness", return_value="Answer 2"):
                     result = server.ask_witness("Q2?", run_id=run_id)
 
                 self.assertIn("follow-up #2", result.lower())
@@ -395,7 +395,7 @@ class WitnessTests(unittest.TestCase):
                         n = call_counter["n"]
                     return f"Answer {n}"
 
-                with mock.patch.object(server, "_query_gemini_inline", side_effect=fake_query):
+                with mock.patch.object(server, "_query_witness", side_effect=fake_query):
                     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                         futures = [pool.submit(server.ask_witness, f"Q{i}?", run_id) for i in range(4)]
                         [f.result() for f in futures]
@@ -443,12 +443,12 @@ class WitnessTests(unittest.TestCase):
                 server._active_sessions[run_id] = {"process": FakeProcess(), "status": "recording"}
 
                 with mock.patch.object(server, "_get_obs", return_value=FakeObs()), \
-                     mock.patch.object(server, "_query_gemini_inline", return_value="## Transcript\nOK"):
+                     mock.patch.object(server, "_query_witness", return_value="## Transcript\nOK"):
                     server.stop_and_analyze(run_id)
 
                 self.assertNotIn(run_id, server._active_sessions)
 
-                with mock.patch.object(server, "_query_gemini_inline", return_value="Yes."):
+                with mock.patch.object(server, "_query_witness", return_value="Yes."):
                     result = server.ask_witness("Was there an error?")
 
                 self.assertIn("Yes.", result)
@@ -519,7 +519,7 @@ class WitnessTests(unittest.TestCase):
                 server._active_sessions[run_id] = {"process": FakeProcess(), "status": "recording"}
 
                 with mock.patch.object(server, "_get_obs", return_value=FakeObs()), \
-                     mock.patch.object(server, "_query_gemini_inline", return_value="## Transcript\nUser said hello."):
+                     mock.patch.object(server, "_query_witness", return_value="## Transcript\nUser said hello."):
                     result = server.stop_and_analyze(run_id)
 
                 loaded = server._load_manifest(run_id)
@@ -568,7 +568,7 @@ class WitnessTests(unittest.TestCase):
                 server._active_sessions[run_id] = {"process": FakeProcess(), "status": "recording"}
 
                 with mock.patch.object(server, "_get_obs", return_value=FakeObs()), \
-                     mock.patch.object(server, "_query_gemini_inline", return_value="## Transcript\nOK"):
+                     mock.patch.object(server, "_query_witness", return_value="## Transcript\nOK"):
                     server.stop_and_analyze(run_id)
 
                 self.assertNotIn(run_id, server._active_sessions)
@@ -621,7 +621,7 @@ class WitnessTests(unittest.TestCase):
                     return "## Transcript\nInline OK"
 
                 with mock.patch.object(server, "_get_obs", return_value=FakeObs()), \
-                     mock.patch.object(server, "_query_gemini_inline", side_effect=track_inline):
+                     mock.patch.object(server, "_query_witness", side_effect=track_inline):
                     server.stop_and_analyze(run_id)
 
                 self.assertEqual(len(inline_calls), 1)
@@ -892,6 +892,11 @@ class StartCaptureTests(unittest.TestCase):
 
 
 class AnalyzeBugTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(server, "WITNESS", "gemini")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_analyze_bug_image_handles_gemini_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             img = Path(tmp) / "screenshot.png"
@@ -934,6 +939,322 @@ class CdpTests(unittest.TestCase):
 
         self.assertEqual(event["method"], "Runtime.consoleAPICalled")
 
+
+
+
+def _codex_events(*items, usage=True):
+    lines = [json.dumps({"type": "thread.started"})]
+    for item in items:
+        lines.append(json.dumps({"type": "item.completed", "item": item}))
+    if usage:
+        lines.append(json.dumps({"type": "turn.completed", "usage": {}}))
+    return "\n".join(lines) + "\n"
+
+
+_VIEW = {"type": "mcp_tool_call", "server": "codex_apps",
+         "tool": "video_understanding.video_view", "status": "completed"}
+
+
+def _msg(text):
+    return {"type": "agent_message", "text": text}
+
+
+class AstraWitnessTests(unittest.TestCase):
+    def _run(self, stdout, returncode=0, suffix=".mp4"):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        video = Path(tmp.name).resolve() / f"recording{suffix}"
+        video.write_bytes(b"x")
+        completed = mock.Mock(returncode=returncode, stdout=stdout, stderr="boom")
+        with mock.patch.object(server, "_find_codex", return_value="/bin/codex"), \
+             mock.patch.object(server.subprocess, "run", return_value=completed) as run:
+            result = server._query_astra(video, "Describe it.")
+        return result, run, video
+
+    def test_returns_last_message_when_the_video_was_watched(self):
+        out = _codex_events(_msg("Looking now."), _VIEW, _msg("## Timeline\nRed then green."))
+        result, run, video = self._run(out)
+
+        self.assertEqual(result, "## Timeline\nRed then green.")
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[:2], ["/bin/codex", "exec"])
+        self.assertIn(server.ASTRA_MODEL, cmd)
+        self.assertIn("daybreak=false", cmd)
+        self.assertEqual(cmd[cmd.index("-s") + 1], "read-only")
+        prompt = run.call_args.kwargs["input"]
+        self.assertIn(str(video), prompt)
+        self.assertIn("Describe it.", prompt)
+
+    def test_refuses_a_report_written_without_watching(self):
+        result, _, _ = self._run(_codex_events(_msg("It probably shows a bug.")))
+
+        self.assertTrue(server._is_analysis_error(result))
+        self.assertIn("without watching", result)
+
+    def test_failed_view_call_does_not_count_as_watching(self):
+        failed = dict(_VIEW, status="failed")
+        result, _, _ = self._run(_codex_events(failed, _msg("Report.")))
+
+        self.assertTrue(server._is_analysis_error(result))
+
+    def test_nonzero_exit_is_an_error(self):
+        result, _, _ = self._run("Error: model unavailable\n", returncode=1)
+
+        self.assertTrue(result.startswith("Astra error:"))
+        self.assertIn("model unavailable", result)
+
+    def test_no_final_message_is_an_error(self):
+        result, _, _ = self._run(_codex_events(_VIEW))
+
+        self.assertTrue(result.startswith("Astra error:"))
+
+    def test_image_is_attached_and_needs_no_video_view(self):
+        result, run, image = self._run(_codex_events(_msg("A gray button.")), suffix=".png")
+
+        self.assertEqual(result, "A gray button.")
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("-i") + 1], str(image))
+        self.assertTrue(cmd[cmd.index("-i") + 2].startswith("-C"))
+        self.assertEqual(cmd[-1], "-")
+
+    def test_missing_codex_is_an_error(self):
+        with mock.patch.object(server, "_find_codex", return_value=None):
+            result = server._query_astra(Path("/tmp/x.mp4"), "p")
+
+        self.assertTrue(result.startswith("Astra error:"))
+        self.assertIn("codex", result)
+
+    def test_timeout_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "r.mp4"
+            video.write_bytes(b"x")
+            with mock.patch.object(server, "_find_codex", return_value="/bin/codex"), \
+                 mock.patch.object(server.subprocess, "run",
+                                   side_effect=server.subprocess.TimeoutExpired("codex", 5)):
+                result = server._query_astra(video, "p")
+
+        self.assertTrue(result.startswith("Astra error:"))
+        self.assertIn("timed out", result)
+
+
+class WitnessDispatchTests(unittest.TestCase):
+    def test_astra_is_the_default_witness(self):
+        self.assertEqual(server.WITNESS, "astra")
+
+    def test_dispatches_to_the_chosen_witness(self):
+        path = Path("/tmp/x.mp4")
+        with mock.patch.object(server, "_query_astra", return_value="A") as astra, \
+             mock.patch.object(server, "_query_gemini_inline", return_value="G") as gemini:
+            with mock.patch.object(server, "WITNESS", "astra"):
+                self.assertEqual(server._query_witness(path, "p"), "A")
+            with mock.patch.object(server, "WITNESS", "gemini"):
+                self.assertEqual(server._query_witness(path, "p"), "G")
+        astra.assert_called_once_with(path, "p")
+        gemini.assert_called_once_with(path, "p")
+
+    def test_analyze_bug_uses_astra_without_a_gemini_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "bug.mp4"
+            video.write_bytes(b"x")
+            with mock.patch.object(server, "WITNESS", "astra"), \
+                 mock.patch.object(server, "_get_gemini", return_value=(None, "GEMINI_API_KEY not set")), \
+                 mock.patch.object(server, "_query_astra", return_value="Saw it.") as astra:
+                result = server.analyze_bug(str(video))
+
+        self.assertEqual(result, "Saw it.")
+        astra.assert_called_once()
+
+class RepairRecordingTests(unittest.TestCase):
+    """OBS's fragmented mp4 can end on a broken audio packet, which a strict decoder rejects whole."""
+
+    def _recording(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "recording.mp4"
+        path.write_bytes(b"as-recorded")
+        return path
+
+    def test_replaces_the_recording_with_the_reencoded_file(self):
+        path = self._recording()
+
+        def fake_run(cmd, **_kwargs):
+            Path(cmd[-1]).write_bytes(b"clean")
+            return mock.Mock(returncode=0, stderr="")
+
+        with mock.patch.object(server, "_find_ffmpeg", return_value="/bin/ffmpeg"), \
+             mock.patch.object(server.subprocess, "run", side_effect=fake_run) as run:
+            warning = server._repair_recording(path)
+
+        self.assertIsNone(warning)
+        self.assertEqual(path.read_bytes(), b"clean")
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("-c:v") + 1], "copy")
+        self.assertEqual(cmd[cmd.index("-c:a") + 1], "aac")
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_keeps_the_recording_when_ffmpeg_fails(self):
+        path = self._recording()
+
+        def fake_run(cmd, **_kwargs):
+            Path(cmd[-1]).write_bytes(b"half")
+            return mock.Mock(returncode=1, stderr="bad input")
+
+        with mock.patch.object(server, "_find_ffmpeg", return_value="/bin/ffmpeg"), \
+             mock.patch.object(server.subprocess, "run", side_effect=fake_run):
+            warning = server._repair_recording(path)
+
+        self.assertIn("bad input", warning)
+        self.assertEqual(path.read_bytes(), b"as-recorded")
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_keeps_the_recording_when_ffmpeg_is_missing(self):
+        path = self._recording()
+
+        with mock.patch.object(server, "_find_ffmpeg", return_value=None):
+            warning = server._repair_recording(path)
+
+        self.assertIn("ffmpeg", warning)
+        self.assertEqual(path.read_bytes(), b"as-recorded")
+
+    def test_stop_and_analyze_repairs_the_recording_before_the_witness_sees_it(self):
+        class FakeProcess:
+            def poll(self):
+                return None
+
+        class FakeObs:
+            def remove_input(self, _name):
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            original_runs_dir = server.RUNS_DIR
+            original_sessions = dict(server._active_sessions)
+            server.RUNS_DIR = Path(tmp)
+            try:
+                run_id = "20260101T000000Z_repair"
+                run_dir = server._run_dir(run_id)
+                run_dir.mkdir(parents=True)
+                source = Path(tmp) / "obs-output.mp4"
+                source.write_bytes(b"as-recorded")
+                server._save_manifest({
+                    "run_id": run_id, "status": "recording", "run_dir": str(run_dir),
+                    "app": {"cwd": str(run_dir), "command": "true", "window_match": "Test"},
+                    "logs": [], "log_offsets": {},
+                    "capture_start_epoch": time.time() - 1, "obs_output_path": str(source),
+                })
+                server._active_sessions[run_id] = {"process": FakeProcess(), "status": "recording"}
+                order = []
+                with mock.patch.object(server, "_get_obs", return_value=FakeObs()), \
+                     mock.patch.object(server, "_stop_obs_recording", return_value=str(source)), \
+                     mock.patch.object(server, "_repair_recording",
+                                       side_effect=lambda p: order.append("repair")) as repair, \
+                     mock.patch.object(server, "_query_witness",
+                                       side_effect=lambda p, q: order.append("witness") or "## Transcript\nOK"):
+                    server.stop_and_analyze(run_id)
+
+                repair.assert_called_once_with(run_dir / "recording.mp4")
+                self.assertEqual(order, ["repair", "witness"])
+            finally:
+                server.RUNS_DIR = original_runs_dir
+                server._active_sessions.clear()
+                server._active_sessions.update(original_sessions)
+
+
+
+class RecordingSettledTests(unittest.TestCase):
+    """OBS returns from stop_record while it is still writing the file."""
+
+    def _client(self, path, writes):
+        class Status:
+            def __init__(self, active):
+                self.output_active = active
+
+        class Client:
+            polls = 0
+
+            def get_record_status(inner):
+                inner.polls += 1
+                if writes:
+                    with open(path, "ab") as fh:
+                        fh.write(writes.pop(0))
+                    return Status(True)
+                return Status(False)
+
+        return Client()
+
+    def test_waits_until_obs_has_finished_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rec.mp4"
+            path.write_bytes(b"a")
+            cl = self._client(path, [b"b", b"c", b"d"])
+            with mock.patch.object(server, "RECORDING_SETTLE_POLL_SECONDS", 0):
+                settled = server._wait_for_recording_file(cl, path)
+            self.assertTrue(settled)
+            self.assertEqual(path.read_bytes(), b"abcd")
+
+    def test_gives_up_after_the_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rec.mp4"
+            path.write_bytes(b"a")
+            cl = self._client(path, [b"x"] * 10000)
+            with mock.patch.object(server, "RECORDING_SETTLE_POLL_SECONDS", 0):
+                settled = server._wait_for_recording_file(cl, path, timeout_secs=0.05)
+            self.assertFalse(settled)
+
+    def test_client_without_status_falls_back_to_a_steady_file_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rec.mp4"
+            path.write_bytes(b"a")
+            with mock.patch.object(server, "RECORDING_SETTLE_POLL_SECONDS", 0):
+                self.assertTrue(server._wait_for_recording_file(object(), path))
+
+    def test_stop_waits_for_the_file_before_returning_its_path(self):
+        calls = []
+
+        class Result:
+            output_path = "/tmp/vf-rec.mp4"
+
+        class Client:
+            def stop_record(self):
+                calls.append("stop")
+                return Result()
+
+        with mock.patch.object(server, "_get_obs", return_value=Client()), \
+             mock.patch.object(server, "_wait_for_recording_file",
+                               side_effect=lambda cl, path: calls.append(("wait", str(path))) or True):
+            manifest = {}
+            out = server._stop_obs_recording(manifest)
+        self.assertEqual(out, "/tmp/vf-rec.mp4")
+        self.assertEqual(calls, ["stop", ("wait", "/tmp/vf-rec.mp4")])
+
+    def test_stop_warns_when_the_file_never_settles(self):
+        class Result:
+            output_path = "/tmp/vf-rec.mp4"
+
+        class Client:
+            def stop_record(self):
+                return Result()
+
+        with mock.patch.object(server, "_get_obs", return_value=Client()), \
+             mock.patch.object(server, "_wait_for_recording_file", return_value=False):
+            manifest = {}
+            server._stop_obs_recording(manifest)
+        self.assertTrue(any("still writing" in w for w in manifest.get("warnings", [])))
+
+
+class MissingSourceTests(unittest.TestCase):
+    def test_first_run_does_not_warn_about_removing_a_source_that_is_not_there(self):
+        class Client:
+            def get_input_settings(self, _name):
+                raise RuntimeError("code 600: No source was found")
+
+            def remove_input(self, _name):
+                raise RuntimeError("Request RemoveInput returned code 600")
+
+        with mock.patch.object(server, "_create_capture_source", return_value=True), \
+             mock.patch.object(server, "_fit_source_to_canvas"), \
+             mock.patch.object(server, "_ensure_mic"):
+            warnings = server._ensure_obs_capture(Client(), 42, None, manage_profile=False)
+        self.assertEqual([w for w in warnings if "remove_input" in w], [])
 
 if __name__ == "__main__":
     unittest.main()
